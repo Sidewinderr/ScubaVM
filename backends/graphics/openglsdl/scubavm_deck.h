@@ -93,6 +93,8 @@ public:
 
 	DeckPage page = PAGE_TRACKPAD;
 	bool light_theme = false;
+	uint32_t accent_ = 0;		// from run.py (BananaOS's accent), 0 = the theme's own
+	uint32_t accent_ink_ = 0;
 	bool shift_on = false;
 	bool ctrl_on = false;
 	bool alt_on = false;
@@ -129,7 +131,23 @@ public:
 
 	void mark_dirty() { dirty_ = true; }
 
+	static uint32_t env_color(const char *name) {
+		const char *env = getenv(name);
+		unsigned int rgb = 0;
+		if (!env || strlen(env) != 6 || sscanf(env, "%6x", &rgb) != 1) return 0;
+		return scuba::RGBA(rgb >> 16, (rgb >> 8) & 0xFF, rgb & 0xFF);
+	}
+
 	scuba::ThemeColors palette() const {
+		scuba::ThemeColors t = base_palette();
+		if (accent_ && accent_ink_) {
+			t.accent = accent_;
+			t.accentInk = accent_ink_;
+		}
+		return t;
+	}
+
+	scuba::ThemeColors base_palette() const {
 		if (light_theme) {
 			return {
 				scuba::RGBA(236, 233, 224), scuba::RGBA(255, 253, 248), scuba::RGBA(244, 240, 232),
@@ -226,6 +244,8 @@ public:
 			if (env && strcmp(env, "light") == 0) light_theme = true;
 			else if (env && strcmp(env, "dark") == 0) light_theme = false;
 			else light_theme = scuba::DetectLightTheme();
+			accent_ = env_color("SCUBAVM_ACCENT");
+			accent_ink_ = env_color("SCUBAVM_ACCENT_INK");
 			dirty_ = true;
 		}
 		double now = now_sec();

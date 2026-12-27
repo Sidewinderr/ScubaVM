@@ -9,6 +9,7 @@ Games: /data/roms/scummvm/ (auto-detected subdirectories)
 import ctypes as c
 import datetime
 import fcntl
+import functools
 import gzip
 import json
 import os
@@ -68,6 +69,81 @@ def detect_theme() -> str:
     except OSError:
         pass
     return "dark"
+
+
+# BananaOS's named accents (Settings > Look & sound). Yellow, its default, is left out: that is ScubaVM's own.
+BANANA_ACCENTS = {
+    "orange": (240, 131, 44), "blue": (74, 159, 224), "red": (232, 87, 77),
+    "green": (86, 191, 107), "purple": (160, 122, 230), "pink": (236, 111, 168),
+}
+
+
+def parse_color(value):
+    """#rgb, #rrggbb or #rrggbbaa as (r, g, b), else None."""
+    if not isinstance(value, str) or not re.fullmatch(r"#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})", value):
+        return None
+    h = value[1:] if len(value) > 4 else "".join(ch * 2 for ch in value[1:])
+    return tuple(int(h[i:i + 2], 16) for i in (0, 2, 4))
+
+
+def contrast(a, b) -> float:
+    def lum(rgb):
+        r, g, b = ((v / 3294.6 if v <= 10 else ((v / 255 + 0.055) / 1.055) ** 2.4) for v in rgb)
+        return 0.2126 * r + 0.7152 * g + 0.0722 * b + 0.05
+    x, y = lum(a), lum(b)
+    return max(x, y) / min(x, y)
+
+
+def load_banana_theme(value: str) -> dict:
+    """The BananaOS theme file for "user:<name>" or "file:<path>"; {} for a built-in one."""
+    if value.startswith("file:"):
+        paths = [Path(value[5:])]
+    elif value.startswith("user:"):
+        paths = [Path(d) / f"{value[5:]}.json" for d in ("/data/banana/themes", "/usr/share/banana/themes")]
+    else:
+        return {}
+    for path in paths:
+        try:
+            txt = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        # these files may have comments and trailing commas
+        txt = re.sub(r'("(?:\\.|[^"\\])*")|//[^\n]*|/\*.*?\*/', lambda m: m[1] or "", txt, flags=re.S)
+        try:
+            theme = json.loads(re.sub(r",(\s*[}\]])", r"\1", txt))
+        except ValueError:
+            return {}
+        return theme if isinstance(theme, dict) else {}
+    return {}
+
+
+@functools.lru_cache(maxsize=1)
+def detect_accent():
+    """BananaOS's accent and the text colour on it, or None to keep ScubaVM's yellow."""
+    conf = {}
+    try:
+        for line in Path("/data/banana/settings.conf").read_text(errors="replace").splitlines():
+            key, eq, value = line.partition("=")
+            if eq:
+                conf[key.strip()] = value.strip()
+    except OSError:
+        return None
+    name = conf.get("accent", "")
+    theme = load_banana_theme(conf.get("theme", ""))
+    own, shades = theme.get("accent"), theme.get("accents")
+    # the order BananaOS uses: the theme's shade of the picked accent, the theme's accent, the picked accent
+    accent = parse_color(shades.get(name)) if isinstance(shades, dict) else None
+    if not accent:
+        accent = parse_color(own.get("base") if isinstance(own, dict) else own)
+    if not accent:
+        accent = BANANA_ACCENTS.get(own if isinstance(own, str) and own else name)
+    if not accent:
+        return None
+    dark, light = (23, 22, 28), (255, 255, 255)
+    mode = conf.get("accent_text")
+    if mode not in ("dark", "light"):
+        mode = "dark" if contrast(accent, dark) >= contrast(accent, light) else "light"
+    return accent, dark if mode == "dark" else light
 
 
 def find_latest_save_slot(game_name: str, game_path: str = "") -> int:
@@ -616,16 +692,21 @@ class DualLibrary:
         if th == "auto":
             th = detect_theme()
         if th == "light":
-            return {
+            pal = {
                 "bg": (236, 233, 224), "card": (255, 253, 248), "border": (196, 192, 182),
                 "ink": (20, 26, 36), "dim": (98, 106, 118), "accent": (214, 144, 0),
                 "accent_ink": (255, 255, 255), "ring": (14, 138, 196),
             }
-        return {
-            "bg": (11, 22, 34), "card": (19, 34, 52), "border": (38, 66, 94),
-            "ink": (244, 246, 248), "dim": (142, 162, 184), "accent": (245, 184, 40),
-            "accent_ink": (14, 22, 32), "ring": (56, 189, 248),
-        }
+        else:
+            pal = {
+                "bg": (11, 22, 34), "card": (19, 34, 52), "border": (38, 66, 94),
+                "ink": (244, 246, 248), "dim": (142, 162, 184), "accent": (245, 184, 40),
+                "accent_ink": (14, 22, 32), "ring": (56, 189, 248),
+            }
+        found = detect_accent()
+        if found and contrast(found[0], pal["card"]) >= 1.5:  # else a selected card would not stand out
+            pal["accent"], pal["accent_ink"] = found
+        return pal
 
     def visible_games(self) -> list:
         favs = set(self.state.get("favorites", []))
@@ -1470,6 +1551,9 @@ def main() -> int:
             if th == "auto":
                 th = detect_theme()
             env["SCUBAVM_THEME"] = th
+            pal = lib.palette()
+            env["SCUBAVM_ACCENT"] = "%02x%02x%02x" % pal["accent"]
+            env["SCUBAVM_ACCENT_INK"] = "%02x%02x%02x" % pal["accent_ink"]
             env["SCUBAVM_GAME_NAME"] = Path(chosen).name
 
             update_scummvm_ini(settings)
